@@ -1,0 +1,148 @@
+name: Build LunarisDolby APK & BakaSU Module
+
+permissions:
+  contents: write
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "16"
+    paths-ignore:
+      - "README*"
+
+jobs:
+  build:
+    name: Build LunarisDolby (API 36)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK 36 & Build-Tools 36.0.0
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Cache AOSP API 36 hidden android.jar
+        id: cache-android-jar
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/aosp-android-36.jar
+          key: aosp-android-36-hidden-jar-v1
+
+      - name: Download & install AOSP API 36 hidden android.jar
+        run: |
+          JAR_CACHE="${{ runner.temp }}/aosp-android-36.jar"
+          if [ "${{ steps.cache-android-jar.outputs.cache-hit }}" != "true" ]; then
+            curl -fSL "https://raw.githubusercontent.com/Reginer/aosp-android-jar/main/android-36/android.jar" -o "$JAR_CACHE"
+          fi
+          SIZE=$(stat -c%s "$JAR_CACHE")
+          echo "AOSP android.jar size: $SIZE bytes"
+          test "$SIZE" -gt 40000000
+          cp "$JAR_CACHE" "$ANDROID_HOME/platforms/android-36/android.jar"
+
+      - name: Set up Gradle 8.13
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+
+      - name: Assemble release APK
+        working-directory: gradle-build
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Zipalign APK
+        run: |
+          mkdir -p artifacts
+          UNSIGNED="gradle-build/app/build/outputs/apk/release/app-release-unsigned.apk"
+          ls -lh "$UNSIGNED"
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -p -f 4 "$UNSIGNED" artifacts/LunarisDolby-aligned.apk
+
+      - name: Sign APK & package BakaSU module
+        env:
+          PLATFORM_PK8_B64: ${{ secrets.PLATFORM_PK8_B64 }}
+          PLATFORM_X509_B64: ${{ secrets.PLATFORM_X509_B64 }}
+        run: |
+          if [ -n "$PLATFORM_PK8_B64" ] && [ -n "$PLATFORM_X509_B64" ]; then
+            printf '%s' "$PLATFORM_PK8_B64" | tr -d '\r\n ' | base64 -d > "$RUNNER_TEMP/platform.pk8"
+            printf '%s' "$PLATFORM_X509_B64" | tr -d '\r\n ' | base64 -d > "$RUNNER_TEMP/platform.x509.pem"
+
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --key "$RUNNER_TEMP/platform.pk8" \
+              --cert "$RUNNER_TEMP/platform.x509.pem" \
+              --out artifacts/LunarisDolby.apk \
+              artifacts/LunarisDolby-aligned.apk
+
+            rm -f "$RUNNER_TEMP/platform.pk8" "$RUNNER_TEMP/platform.x509.pem"
+
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs artifacts/LunarisDolby.apk
+
+            rm -rf mod_tmp
+            cp -r bakasu-module mod_tmp
+            mkdir -p mod_tmp/system/system_ext/priv-app/LunarisDolby
+            mkdir -p mod_tmp/system/system_ext/etc/permissions
+            mkdir -p mod_tmp/system/system_ext/etc/sysconfig
+
+            cp artifacts/LunarisDolby.apk mod_tmp/system/system_ext/priv-app/LunarisDolby/LunarisDolby.apk
+            cp LunarisDolby/privapp-permissions-dolby.xml mod_tmp/system/system_ext/etc/permissions/privapp-permissions-dolby.xml
+            cp LunarisDolby/preinstalled-packages-platform-dolby.xml mod_tmp/system/system_ext/etc/sysconfig/preinstalled-packages-platform-dolby.xml
+
+            cat > mod_tmp/module.prop <<EOF
+          id=lunaris_dolby_coful
+          name=LunarisDolby (Moto G31 coful)
+          version=v1.0-build.${{ github.run_number }}
+          versionCode=${{ github.run_number }}
+          author=Gamehacker271
+          description=LunarisDolby UI signed with platform keys over stock Motorola Dolby DMS HAL (hides MotoDolbyDax3 & daxService).
+          EOF
+
+            (cd mod_tmp && zip -r9 "../artifacts/LunarisDolby-coful-BakaSU-build-${{ github.run_number }}.zip" .)
+            rm -rf mod_tmp
+            rm -f artifacts/LunarisDolby-aligned.apk
+            echo "SIGNED=true" >> "$GITHUB_ENV"
+          else
+            cp artifacts/LunarisDolby-aligned.apk artifacts/LunarisDolby-unsigned.apk
+            rm -f artifacts/LunarisDolby-aligned.apk
+            echo "SIGNED=false" >> "$GITHUB_ENV"
+            {
+              echo "### Unsigned build succeeded"
+              echo ""
+              echo "Add repository secrets \`PLATFORM_PK8_B64\` and \`PLATFORM_X509_B64\` in **Settings -> Secrets and variables -> Actions**, then re-run this workflow to produce the signed APK and BakaSU module ZIP."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          ls -lh artifacts/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lunaris-dolby-build-${{ github.run_number }}
+          path: artifacts/
+          retention-days: 14
+
+      - name: Publish GitHub Release (signed builds only)
+        if: env.SIGNED == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: dolby-build-${{ github.run_number }}
+          name: LunarisDolby (coful) Build #${{ github.run_number }}
+          prerelease: false
+          body: |
+            Platform-signed `LunarisDolby` build for Moto G31 (`coful`/`cofud`).
+
+            - **Commit:** `${{ github.sha }}`
+            - **Files:**
+              - `LunarisDolby-coful-BakaSU-build-${{ github.run_number }}.zip` — Flashable BakaSU/KernelSU/Magisk module (mounts `LunarisDolby` in `/system_ext/priv-app` and hides stock `MotoDolbyDax3` + `daxService`)
+              - `LunarisDolby.apk` — Standalone platform-signed APK
+          files: |
+            artifacts/LunarisDolby.apk
+            artifacts/LunarisDolby-coful-BakaSU-build-${{ github.run_number }}.zip
