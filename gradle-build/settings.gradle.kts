@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "LunarisDolbyBuild"
-include(":app")
+include(":hiddenapi-stub", ":app")

@@ -51,6 +51,7 @@ android {
 }
 
 dependencies {
+    compileOnly(project(":hiddenapi-stub"))
     implementation(platform("androidx.compose:compose-bom:2025.10.01"))
     implementation("androidx.compose.animation:animation")
     implementation("androidx.compose.foundation:foundation")
