@@ -1,3 +1,5 @@
+# Builds LunarisDolby APK and packages a BakaSU/KernelSU module.
+# Signs automatically when PLATFORM_PK8_B64 and PLATFORM_X509_B64 secrets exist.
 name: Build LunarisDolby APK & BakaSU Module
 
 permissions:
